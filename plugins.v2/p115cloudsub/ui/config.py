@@ -197,15 +197,15 @@ class UIConfig:
                                                     'model': 'search_source_order',
                                                     'label': '搜索源优先级（按选择顺序排序）',
                                                     'items': [
+                                                        {'title': 'Nullbr', 'value': 'nullbr'},
                                                         {'title': 'PanSou (盘搜)', 'value': 'pansou'},
-                                                        {'title': 'HDHive (影巢)', 'value': 'hdhive'},
                                                         {'title': 'TG 频道/群', 'value': 'tg'}
                                                     ],
                                                     'multiple': True,
                                                     'chips': True,
                                                     'clearable': True,
                                                     'closable-chips': True,
-                                                    'hint': '按选择的先后顺序依次搜索，前面的源搜到结果就不再查询后面的；留空使用默认优先级 HDHive > PanSou；未选入的已启用源会自动排在末尾',
+                                                    'hint': '按选择的先后顺序依次搜索，前面的源搜到结果就不再查询后面的；留空使用默认优先级 Nullbr > PanSou > TG；未选入的已启用源会自动排在末尾',
                                                     'persistent-hint': True
                                                 }
                                             }]
@@ -247,75 +247,25 @@ class UIConfig:
                                              'content': [{'component': 'VTextField', 'props': {"clearable": True, 'model': 'pansou_password', 'label': 'PanSou 密码', 'type': 'password', 'placeholder': '启用认证时填写'}}]}
                                         ]
                                     },
-                                    # HDHive说明
+                                    # Nullbr 说明
                                     {
                                         'component': 'VRow',
                                         'content': [{
                                             'component': 'VCol',
                                             'props': {'cols': 12},
-                                            'content': [{'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'text': 'HDHive资源查询：基于TMDB ID查询115网盘资源。API模式使用OpenAPI应用查询；Playwright模式使用浏览器模拟获取分享链接（需安装 playwright 和 chromium）'}}]
+                                            'content': [{'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'text': 'Nullbr 搜索：基于 TMDB ID 查询 115 网盘分享链接，需在 nullbr.me 注册应用获取 APP ID 与 API Key'}}]
                                         }]
                                     },
-                                    # HDHive OpenAPI 接入说明
-                                    {
-                                        'component': 'VRow',
-                                        'content': [{
-                                            'component': 'VCol',
-                                            'props': {'cols': 12},
-                                            'content': [{'component': 'VAlert', 'props': {'type': 'warning', 'variant': 'tonal',
-                                                'text': 'HDHive 已升级为 OpenAPI 应用 + OAuth 用户授权，旧个人 API Key 已失效。接入步骤：'
-                                                        '① 在影巢申请 OpenAPI 应用（回调模式选 redirect，scope 勾选 query/unlock），获得 Client ID 和应用 Secret；'
-                                                        '② 在下方填写 Client ID、应用 Secret、回调地址（须与应用配置一致）并保存；'
-                                                        '③ 打开插件日志中输出的授权链接，登录影巢确认授权；'
-                                                        '④ 授权后浏览器跳转到回调地址，复制地址栏中 code= 后面的授权码填入下方「授权码」并保存，插件会自动换取并维护用户 Token。'}}]
-                                        }]
-                                    },
-                                    # HDHive 配置
+                                    # Nullbr 配置
                                     {
                                         'component': 'VRow',
                                         'content': [
-                                             {'component': 'VCol', 'props': {'cols': 12, 'md': 4},
-                                             'content': [{'component': 'VSwitch', 'props': {'model': 'hdhive_enabled', 'label': '启用 HDHive'}}]},
+                                            {'component': 'VCol', 'props': {'cols': 6, 'md': 3},
+                                             'content': [{'component': 'VSwitch', 'props': {'model': 'nullbr_enabled', 'label': '启用 Nullbr'}}]},
                                             {'component': 'VCol', 'props': {'cols': 12, 'md': 4},
-                                             'content': [{'component': 'VSelect', 'props': {'model': 'hdhive_query_mode', 'label': '查询模式',
-                                                 'items': [{'title': 'API 模式', 'value': 'api'}, {'title': 'Playwright 模式', 'value': 'playwright'}]}}]},
-                                            {'component': 'VCol', 'props': {'cols': 12, 'md': 4},
-                                             'content': [{'component': 'VTextField', 'props': {"clearable": True, 'model': 'hdhive_client_id', 'label': 'HDHive Client ID', 'placeholder': 'OpenAPI 应用公开 ID（app_xxx）'}}]}
-                                        ]
-                                    },
-                                    # HDHive OpenAPI 凭证
-                                    {
-                                        'component': 'VRow',
-                                        'content': [
-                                            {'component': 'VCol', 'props': {'cols': 12, 'md': 4},
-                                             'content': [{'component': 'VTextField', 'props': {"clearable": True, 'model': 'hdhive_api_key', 'label': 'HDHive 应用 Secret', 'type': 'password', 'placeholder': 'OpenAPI 应用 Secret（X-API-Key）'}}]},
-                                            {'component': 'VCol', 'props': {'cols': 12, 'md': 4},
-                                             'content': [{'component': 'VTextField', 'props': {"clearable": True, 'model': 'hdhive_redirect_uri', 'label': '回调地址', 'placeholder': '须与 OpenAPI 应用配置完全一致'}}]},
-                                            {'component': 'VCol', 'props': {'cols': 12, 'md': 4},
-                                             'content': [{'component': 'VTextField', 'props': {"clearable": True, 'model': 'hdhive_auth_code', 'label': '授权码', 'placeholder': '授权后回调地址中的 code 参数，保存后自动换取 Token',
-                                                 'hint': '一次性使用，换取 Token 成功后自动清空', 'persistent-hint': True}}]}
-                                        ]
-                                    },
-                                    # HDHive 账号密码配置
-                                    {
-                                        'component': 'VRow',
-                                        'content': [
-                                            {'component': 'VCol', 'props': {'cols': 12, 'md': 4},
-                                             'content': [{'component': 'VTextField', 'props': {'model': 'hdhive_username', 'label': 'HDHive 用户名', 'placeholder': 'Playwright 模式下需要'}}]},
+                                             'content': [{'component': 'VTextField', 'props': {"clearable": True, 'model': 'nullbr_appid', 'label': 'Nullbr APP ID', 'placeholder': 'nullbr 应用 ID'}}]},
                                             {'component': 'VCol', 'props': {'cols': 12, 'md': 5},
-                                             'content': [{'component': 'VTextField', 'props': {"clearable": True, 'model': 'hdhive_password', 'label': 'HDHive 密码', 'type': 'password', 'placeholder': 'Playwright 模式下需要'}}]}
-                                        ]
-                                    },
-                                    # HDHive 积分配置
-                                    {
-                                        'component': 'VRow',
-                                        'content': [
-                                            {'component': 'VCol', 'props': {'cols': 12, 'md': 4},
-                                             'content': [{'component': 'VSwitch', 'props': {'model': 'hdhive_auto_unlock', 'label': '自动解锁资源', 'hint': '关闭时仅查询免费资源'}}]},
-                                            {'component': 'VCol', 'props': {'cols': 12, 'md': 4},
-                                             'content': [{'component': 'VTextField', 'props': {'model': 'hdhive_max_unlock_points', 'label': '累计解锁总预算', 'type': 'number', 'placeholder': '50', 'hint': '一次任务最多允许消耗的积分总和'}}]},
-                                            {'component': 'VCol', 'props': {'cols': 12, 'md': 4},
-                                             'content': [{'component': 'VTextField', 'props': {'model': 'hdhive_max_points_per_sub', 'label': '单订阅解锁预算', 'type': 'number', 'placeholder': '20', 'hint': '处理单个订阅时允许消耗的最大积分'}}]}
+                                             'content': [{'component': 'VTextField', 'props': {"clearable": True, 'model': 'nullbr_api_key', 'label': 'Nullbr API Key', 'type': 'password', 'placeholder': 'nullbr 应用 API Key'}}]}
                                         ]
                                     },
                                     # TG 频道/群搜索
@@ -360,7 +310,9 @@ class UIConfig:
                                             {'component': 'VCol', 'props': {'cols': 12, 'md': 3},
                                              'content': [{'component': 'VSwitch', 'props': {'model': 'tg_forward_enabled', 'label': '启用自动转发'}}]},
                                             {'component': 'VCol', 'props': {'cols': 12, 'md': 5},
-                                             'content': [{'component': 'VTextField', 'props': {'model': 'tg_forward_target', 'label': '目标群 ID', 'placeholder': '-1004457138334', 'hint': '消息转发到的目标群组 ID'}}]}
+                                             'content': [{'component': 'VTextField', 'props': {'model': 'tg_forward_target', 'label': '目标群 ID', 'placeholder': '-1004457138334', 'hint': '消息转发到的目标群组 ID'}}]},
+                                            {'component': 'VCol', 'props': {'cols': 12, 'md': 4},
+                                             'content': [{'component': 'VTextField', 'props': {"clearable": True, 'model': 'tg_proxy', 'label': 'TG 专用代理', 'placeholder': 'socks5://127.0.0.1:7890', 'hint': 'TG 转发/搜索专用；留空使用 MoviePilot 全局代理', 'persistent-hint': True}}]}
                                         ]
                                     },
                                 ]}  # end VExpansionPanelText
@@ -766,7 +718,7 @@ class UIConfig:
                             'text': '整理记录评分（合并）',
                             'events': {
                                 'click': {
-                                    'api': f'/plugin/P115StrgmSub/batch_re_score?apikey={settings.API_TOKEN}',
+                                    'api': f'/plugin/P115CloudSub/batch_re_score?apikey={settings.API_TOKEN}',
                                     'method': 'post'
                                 }
                             }
@@ -781,7 +733,7 @@ class UIConfig:
                             'text': '强制重评分（覆盖+清理脏数据）',
                             'events': {
                                 'click': {
-                                    'api': f'/plugin/P115StrgmSub/force_re_score?apikey={settings.API_TOKEN}',
+                                    'api': f'/plugin/P115CloudSub/force_re_score?apikey={settings.API_TOKEN}',
                                     'method': 'post'
                                 }
                             }
@@ -824,26 +776,10 @@ class UIConfig:
             "nullbr_enabled": False,
             "nullbr_appid": "",
             "nullbr_api_key": "",
-            "hdhive_enabled": False,
-            "hdhive_query_mode": "api",
-            "hdhive_api_key": "",
-            "hdhive_client_id": "",
-            "hdhive_redirect_uri": "",
-            "hdhive_auth_code": "",
-            "hdhive_access_token": "",
-            "hdhive_refresh_token": "",
-            "hdhive_token_expires_at": 0,
-            "hdhive_auto_unlock": False,
-            "hdhive_max_unlock_points": 50,
-            "hdhive_max_points_per_sub": 20,
-            "hdhive_username": "",
-            "hdhive_password": "",
-            "hdhive_cookie": "",
-            "hdhive_auto_refresh": True,
-            "hdhive_refresh_before": 86400,
             "tg_enabled": False,
             "tg_bot_token": "",
             "tg_channel_ids": "",
+            "tg_proxy": "",
             "tg_forward_enabled": False,
             "tg_forward_target": "",
             "search_source_order": [],
@@ -1059,7 +995,7 @@ class UIConfig:
                                     'text': '立即搜索',
                                     'events': {
                                         'click': {
-                                            'api': f'/plugin/P115StrgmSub/sync_subscribes?apikey={settings.API_TOKEN}',
+                                            'api': f'/plugin/P115CloudSub/sync_subscribes?apikey={settings.API_TOKEN}',
                                             'method': 'get'
                                         }
                                     }
@@ -1074,7 +1010,7 @@ class UIConfig:
                                     'text': '清空历史记录',
                                     'events': {
                                         'click': {
-                                            'api': f'/plugin/P115StrgmSub/clear_history?apikey={settings.API_TOKEN}',
+                                            'api': f'/plugin/P115CloudSub/clear_history?apikey={settings.API_TOKEN}',
                                             'method': 'post'
                                         }
                                     }
