@@ -1,6 +1,6 @@
 """
 处理器模块
-包含搜索、同步（含洗版/守护拆分）、订阅、API等处理逻辑
+包含搜索、同步、订阅、API等处理逻辑
 """
 from .search import SearchHandler
 from .sync import SyncHandler

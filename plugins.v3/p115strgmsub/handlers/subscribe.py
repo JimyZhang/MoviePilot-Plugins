@@ -2,7 +2,7 @@
 订阅处理模块
 负责订阅状态检查、完成、站点更新等逻辑（v1.2.5）
 """
-from typing import List, Callable, Dict, Any
+from typing import List, Callable, Dict, Any, Optional
 from sqlalchemy import text
 
 from app.core.metainfo import MetaInfo
@@ -13,6 +13,12 @@ from app.db.models.site import Site
 from app.log import logger
 from app.schemas import MediaInfo
 from app.schemas.types import MediaType, NotificationType
+
+
+def _tv_type_value() -> str:
+    """兼容 MediaType.TV 为枚举（有 .value）或字符串两种形态"""
+    tv = MediaType.TV
+    return getattr(tv, "value", tv)
 
 
 class SubscribeHandler:
@@ -42,14 +48,71 @@ class SubscribeHandler:
 
     # ------------------ 订阅完成逻辑（完整保留） ------------------
 
+    def sync_lack_episode_with_library(self,
+                                       subscribe,
+                                       library_lack: int,
+                                       season: Optional[int] = None) -> bool:
+        """
+        v1.5.8：把订阅的缺失集数校准为"媒体库真实缺失"的集数。
+
+        MoviePilot 只在"总集数变化 / 下载事件 / 洗版"等时机回写 lack_episode，
+        删除剧集、重置订阅都不会触发对账，导致订阅页显示的
+        "已订阅集数 = total_episode - lack_episode"长期不准。
+        本插件每轮同步都会拿 get_no_exists_info（媒体库口径）的结果对账一次。
+
+        注意：未播出的剧集在 no_exists 里同样计入缺失，因此不会误算成 0，
+        也就不会触发"订阅完成移入历史记录"。
+
+        :param subscribe: 订阅对象
+        :param library_lack: 媒体库口径的缺失集数
+        :param season: 季数，仅用于日志
+        :return: 是否发生了写库
+        """
+        try:
+            if subscribe is None:
+                return False
+            if getattr(subscribe, "type", None) != _tv_type_value():
+                return False
+            total_episode = subscribe.total_episode or 0
+            if total_episode <= 0:
+                return False
+
+            library_lack = max(0, min(int(library_lack or 0), total_episode))
+            current_lack = subscribe.lack_episode or 0
+            if library_lack == current_lack:
+                return False
+
+            SubscribeOper().update(subscribe.id, {"lack_episode": library_lack})
+            try:
+                subscribe.lack_episode = library_lack
+            except Exception:
+                pass
+            season_text = f" S{season}" if season else ""
+            logger.info(
+                f"校准订阅 {subscribe.name}{season_text} 缺失集数（以媒体库为准）："
+                f"{current_lack} -> {library_lack}"
+            )
+            return True
+        except Exception as e:
+            logger.warning(
+                f"校准订阅 {getattr(subscribe, 'name', None)} 缺失集数失败：{e}"
+            )
+            return False
+
     def check_and_finish_subscribe(
         self,
         subscribe,
         mediainfo: MediaInfo,
-        success_episodes: List[int]
+        success_episodes: List[int],
+        library_lack: Optional[int] = None
     ):
         """
         检查订阅是否完成，如果完成则调用官方接口
+
+        :param library_lack: v1.5.8 新增，媒体库口径的真实缺失集数。
+                             提供时用它写回 lack_episode（订阅页显示值），
+                             避免用"插件自己的 note"反推导致计数不准；
+                             "是否完成订阅"仍按 note 覆盖率判断，保持原有行为。
         """
         try:
             current_note = subscribe.note or []
@@ -62,13 +125,24 @@ class SubscribeHandler:
             total_episode = subscribe.total_episode or 0
             start_episode = subscribe.start_episode or 1
 
+            # 完成判定：按订阅目标范围是否被 note 覆盖（保持原有行为）
+            finished = False
             if mediainfo.type == MediaType.TV and total_episode > 0:
                 expected_episodes = set(range(start_episode, total_episode + 1))
                 downloaded_episodes = set(new_note)
                 remaining_episodes = expected_episodes - downloaded_episodes
-                new_lack = len(remaining_episodes)
+                finished = not remaining_episodes
+                note_lack = len(remaining_episodes)
             else:
                 new_lack = max(0, current_lack - len(success_episodes))
+                finished = new_lack == 0
+
+            # 缺失集数：优先采用媒体库口径，其次退回 note 反推
+            if mediainfo.type == MediaType.TV and total_episode > 0:
+                if library_lack is not None:
+                    new_lack = max(0, int(library_lack))
+                else:
+                    new_lack = note_lack
 
             update_data = {}
             if new_note != current_note:
@@ -81,7 +155,7 @@ class SubscribeHandler:
             if update_data:
                 SubscribeOper().update(subscribe.id, update_data)
 
-            if new_lack == 0:
+            if finished:
                 logger.info(f"订阅 {subscribe.name} 已完成，准备移至历史记录")
 
                 meta = MetaInfo(subscribe.name)
@@ -102,6 +176,18 @@ class SubscribeHandler:
                         lefts={},
                         force=True
                     )
+                    # MP 对洗版订阅可能返回「继续洗版」（不移入历史），这里回查真实状态再决定文案与通知
+                    remain = None
+                    try:
+                        remain = SubscribeOper().get(subscribe.id)
+                    except Exception as e:
+                        logger.debug(f"回查订阅状态失败：{e}")
+                    if remain is not None:
+                        logger.info(
+                            f"订阅 {subscribe.name} 仍在追踪（state={getattr(remain, 'state', '-')}，"
+                            f"优先级={getattr(remain, 'current_priority', None)}），洗版继续"
+                        )
+                        return
                     logger.info(f"订阅 {subscribe.name} 已移至历史记录")
                     if self._notify and self._post_message:
                         season_text = f" 第{subscribe.season}季" if subscribe.type == MediaType.TV.value and subscribe.season else ""
@@ -150,18 +236,28 @@ class SubscribeHandler:
     def _ensure_115_site_id(db) -> int:
         row = db.execute(text("SELECT id FROM site WHERE name=:name LIMIT 1"), {"name": "115网盘"}).fetchone()
         if row and row[0] is not None:
-            return int(row[0])
+            site_id = int(row[0])
+            # v1.5.5：补齐 domain，避免订阅资源匹配按域名过滤时因空域名失效
+            result = db.execute(
+                text("UPDATE site SET domain=:d WHERE id=:i AND (domain IS NULL OR domain='')"),
+                {"d": "115.com", "i": site_id}
+            )
+            if getattr(result, "rowcount", 0):
+                db.commit()
+                logger.info(f"已补齐站点域名：115网盘(id={site_id}) domain=115.com")
+            return site_id
 
         # existing = Site.get(db, -1)
         row_ex = db.execute(text("SELECT id FROM site WHERE id=:i"), {"i": -1}).fetchone()
         if not row_ex:
             db.execute(
                 text(
-                    "INSERT INTO site (id, name, url, is_active, limit_interval, limit_count, limit_seconds, timeout) "
-                    "VALUES (:id,:name,:url,:is_active,:limit_interval,:limit_count,:limit_seconds,:timeout)"
+                    "INSERT INTO site (id, name, url, domain, is_active, limit_interval, limit_count, limit_seconds, timeout) "
+                    "VALUES (:id,:name,:url,:domain,:is_active,:limit_interval,:limit_count,:limit_seconds,:timeout)"
                 ),
                 {
-                    "id": -1, "name": "115网盘", "url": "https://115.com", "is_active": True,
+                    "id": -1, "name": "115网盘", "url": "https://115.com", "domain": "115.com",
+                    "is_active": True,
                     "limit_interval": 10000000, "limit_count": 1, "limit_seconds": 10000000, "timeout": 1
                 }
             )
@@ -244,6 +340,8 @@ class SubscribeHandler:
                 subscribe_oper.update(s.id, {"sites": value})
                 updated += 1
 
+            # V3 的显式 Session 由调用方提交，关闭 Session 不会自动保存。
+            db.commit()
             logger.info(f"{action_desc}：已更新 {updated} 个订阅（跳过 {excluded} 个排除订阅）")
             return site_ids_uniq
 
@@ -277,6 +375,7 @@ class SubscribeHandler:
                 subscribe_oper.update(s.id, {"sites": value})
                 updated += 1
 
+            db.commit()
             logger.info(f"已屏蔽系统订阅：全量订阅仅115网盘（已更新 {updated} 个，跳过 {excluded} 个排除订阅）")
             return [site_id_115]
 
@@ -292,6 +391,7 @@ class SubscribeHandler:
             storage = self._guess_sites_storage_format_for_subscribe(db, int(subscribe_id))
             value = str(site_id_115) if storage == "str" else [site_id_115]
             SubscribeOper(db=db).update(int(subscribe_id), {"sites": value})
+            db.commit()
             logger.info(f"已屏蔽系统订阅：检测到新增订阅，准备拉回仅115（subscribe_id={subscribe_id}）")
             return [site_id_115]
 
@@ -327,5 +427,6 @@ class SubscribeHandler:
             storage = self._guess_sites_storage_format_for_subscribe(db, int(subscribe_id))
             value = ",".join(str(x) for x in site_ids_uniq) if storage == "str" else site_ids_uniq
             SubscribeOper(db=db).update(int(subscribe_id), {"sites": value})
+            db.commit()
             logger.info(f"已恢复系统订阅：新增订阅已同步窗口站点（subscribe_id={subscribe_id}）")
             return site_ids_uniq

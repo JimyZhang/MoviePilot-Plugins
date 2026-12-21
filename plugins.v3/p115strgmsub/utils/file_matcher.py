@@ -4,186 +4,140 @@
 """
 import re
 from pathlib import Path
-from typing import List, Optional, Set, Tuple, Dict
+from typing import List, Optional, Set, Tuple
 from app.core.metainfo import MetaInfo
 from app.schemas import MediaInfo
 from app.log import logger
 
+from . import mp_filter
+
+# 从资源标题/文件名里识别年份（仅 19xx / 20xx，避免把 1080p、2160p、H.265 当成有效年份）
+_YEAR_IN_NAME_RE = re.compile(r'(?<!\d)(19\d{2}|20\d{2})(?!\d)')
+
 
 class SubscribeFilter:
-    """订阅过滤条件"""
+    """
+    订阅过滤条件
 
-    def __init__(self, quality: str = None, resolution: str = None, effect: str = None,
-                 include: str = None, exclude: str = None, filter: str = None,
-                 filter_group_rules: List[Dict] = None, strict: bool = True,
-                 framerate: str = None, bit_depth: str = None, vivid_pattern: str = None,
-                 hq_pattern: str = None):
+    优先复用 MoviePilot 原生口径：
+      1. TorrentHelper.filter_torrent —— 按订阅的 quality / resolution / effect / include / exclude 硬过滤
+      2. FilterModule.filter_torrents —— 按订阅规则组（或系统默认组）打优先级
+
+    MP 侧不可用（非 MP 环境、规则组读取失败等）时回退到内置的三正则判定，
+    保证插件在任何情况下都能工作。
+    """
+
+    def __init__(
+            self,
+            quality: str = None,
+            resolution: str = None,
+            effect: str = None,
+            strict: bool = True,
+            mediainfo=None,
+            mp_params: Optional[dict] = None,
+            rule_groups: Optional[List[str]] = None,
+    ):
         """
-        初始化过滤条件
-
-        :param quality: 质量正则表达式，如 "WEB-?DL|WEB-?RIP"
-        :param resolution: 分辨率正则表达式，如 "4K|2160p|x2160"
-        :param effect: 特效正则表达式
-        :param include: 包含正则（匹配则放行）
-        :param exclude: 排除正则（硬拒绝型，命中即拒绝）
-        :param filter: 过滤正则（硬拒绝型，命中即拒绝）
-        :param filter_group_rules: MP订阅过滤规则组列表，用于层级评分
-        :param strict: 是否严格匹配，False 时不符合条件的资源也会被接受但分数较低
-        :param framerate: 帧率正则，如 r"60fps|120fps"，匹配加 100 分
-        :param bit_depth: 比特深度正则，如 r"10bit|12bit"，匹配加 100 分
-        :param vivid_pattern: HDR Vivid 加分正则，匹配则在 effect 基础上额外 +50
-        :param hq_pattern: 高码率（HQ）加分正则，匹配额外 +100 分
+        :param quality: 质量正则（回退用）
+        :param resolution: 分辨率正则（回退用）
+        :param effect: 特效正则（回退用）
+        :param strict: 回退模式下是否严格匹配
+        :param mediainfo: MP MediaInfo，供规则组按媒体类型/分类挑选
+        :param mp_params: MP 硬过滤参数（quality/resolution/effect/include/exclude）
+        :param rule_groups: MP 规则组名称列表
         """
         self.quality = quality
         self.resolution = resolution
         self.effect = effect
-        self.include = include
-        self.exclude = exclude
-        self.filter = filter
-        self.filter_group_rules = filter_group_rules
         self.strict = strict
-        self.framerate = framerate
-        self.bit_depth = bit_depth
-        self.vivid_pattern = vivid_pattern
-        self.hq_pattern = hq_pattern
+        self.mediainfo = mediainfo
+        self.mp_params = mp_params or {}
+        self.rule_groups = rule_groups or []
+        self._mp_enabled = mp_filter.is_available()
+        # 上一次 MP 规则组命中的优先级（100=第一层），供调用方写回订阅
+        self.last_pri_order = None
 
     def has_filters(self) -> bool:
-        """
-        是否有任何过滤条件
-        """
-        return bool(self.quality or self.resolution or self.effect
-                    or self.include or self.exclude or self.filter
-                    or self.filter_group_rules
-                    or self.framerate or self.bit_depth or self.vivid_pattern
-                    or self.hq_pattern)
-
-    def _is_rejected(self, file_name: str) -> Tuple[bool, str]:
-        """拒绝型过滤：exclude/filter 命中即拒绝，永远不放行"""
-        if self.exclude and re.search(self.exclude, file_name, re.IGNORECASE):
-            return True, f"命中 exclude: {self.exclude}"
-        if self.filter and re.search(self.filter, file_name, re.IGNORECASE):
-            return True, f"命中 filter: {self.filter}"
-        return False, ""
+        """是否有任何过滤条件"""
+        if self.mp_params or self.rule_groups:
+            return True
+        return bool(self.quality or self.resolution or self.effect)
 
     def match(self, file_name: str) -> Tuple[bool, int]:
         """
-        检查文件名是否符合过滤条件
+        检查文件名是否符合订阅条件
 
         :param file_name: 文件名
-        :return: (是否匹配, 匹配分数) - 分数越高越优先
-                 严格模式下不匹配返回 (False, 0)
-                 非严格模式下不匹配返回 (True, 较低分数)
+        :return: (是否通过, 优先级分数) - 分数越大越优（10000 - pri_order）
         """
         if not self.has_filters():
             return True, 0
 
-        # 排除规则优先：命中即直接拒绝，任何模式下都不放行
-        rejected, reason = self._is_rejected(file_name)
-        if rejected:
-            logger.info(f"文件 {file_name} 被排除规则拒绝：{reason}")
-            return False, 0
+        # 优先走 MoviePilot 原生口径
+        if self._mp_enabled and (self.mp_params or self.rule_groups):
+            result = mp_filter.match_file(
+                file_name=file_name,
+                params=self.mp_params,
+                rule_groups=self.rule_groups,
+                mediainfo=self.mediainfo,
+            )
+            if result is not None:
+                matched, score = result
+                if matched and 9900 <= score <= 10000:
+                    self.last_pri_order = score - 9900
+                logger.info(
+                    f"【MP过滤】{file_name} -> {'通过' if matched else '拒绝'}"
+                    f"{f'（优先级分 {score}）' if matched else ''}"
+                )
+                return matched, score
 
+        return self._match_legacy(file_name)
+
+    def _match_legacy(self, file_name: str) -> Tuple[bool, int]:
+        """MP 不可用时的回退判定（插件原有三正则逻辑）"""
         score = 0
-        matched_count = 0
-        total_rules = 0
 
-        # 检查质量
         if self.quality:
-            total_rules += 1
             if re.search(self.quality, file_name, re.IGNORECASE):
-                score += 100  # 质量匹配加 100 分
-                matched_count += 1
-                logger.info(f"文件 {file_name} 匹配质量规则: {self.quality}")
-            else:
-                logger.info(f"文件 {file_name} 不匹配质量规则: {self.quality}")
-                if self.strict:
-                    return False, 0
+                score += 100
+            elif self.strict:
+                return False, 0
 
-        # 检查分辨率
         if self.resolution:
-            total_rules += 1
             if re.search(self.resolution, file_name, re.IGNORECASE):
-                score += 100  # 分辨率匹配加 100 分
-                matched_count += 1
-                logger.info(f"文件 {file_name} 匹配分辨率规则: {self.resolution}")
-            else:
-                logger.info(f"文件 {file_name} 不匹配分辨率规则: {self.resolution}")
-                if self.strict:
-                    return False, 0
+                score += 100
+            elif self.strict:
+                return False, 0
 
-        # 检查特效（effect）
-        effect_matched = False
         if self.effect:
-            total_rules += 1
             if re.search(self.effect, file_name, re.IGNORECASE):
-                score += 100  # 特效匹配加 100 分
-                matched_count += 1
-                effect_matched = True
-                logger.info(f"文件 {file_name} 匹配特效规则: {self.effect}")
-            else:
-                logger.info(f"文件 {file_name} 不匹配特效规则: {self.effect}")
-                if self.strict:
-                    return False, 0
+                score += 100
+            elif self.strict:
+                return False, 0
 
-        # HDR Vivid 加分：effect 已匹配且命中 vivid_pattern → 额外 +50
-        vivid_bonus_applied = False
-        if effect_matched and self.vivid_pattern:
-            if re.search(self.vivid_pattern, file_name, re.IGNORECASE):
-                score += 50
-                vivid_bonus_applied = True
-                logger.info(f"文件 {file_name} 匹配 HDR Vivid 规则: {self.vivid_pattern} → +50")
-
-        # 检查帧率
-        if self.framerate:
-            total_rules += 1
-            if re.search(self.framerate, file_name, re.IGNORECASE):
-                score += 100  # 帧率匹配加 100 分
-                matched_count += 1
-                logger.info(f"文件 {file_name} 匹配帧率规则: {self.framerate}")
-            else:
-                logger.info(f"文件 {file_name} 不匹配帧率规则: {self.framerate}")
-
-        # 检查高码率（HQ）：独立维度，匹配额外 +150 分（高于帧率/色深的 +100，HQ权重更高）
-        if self.hq_pattern:
-            total_rules += 1
-            if re.search(self.hq_pattern, file_name, re.IGNORECASE):
-                score += 150  # 高码率匹配加 150 分
-                matched_count += 1
-                logger.info(f"文件 {file_name} 匹配高码率规则: {self.hq_pattern} → +150")
-            else:
-                logger.info(f"文件 {file_name} 不匹配高码率规则: {self.hq_pattern}")
-
-        # 检查比特深度
-        if self.bit_depth:
-            total_rules += 1
-            if re.search(self.bit_depth, file_name, re.IGNORECASE):
-                score += 100  # 比特深度匹配加 100 分
-                matched_count += 1
-                logger.info(f"文件 {file_name} 匹配比特深度规则: {self.bit_depth}")
-            else:
-                logger.info(f"文件 {file_name} 不匹配比特深度规则: {self.bit_depth}")
-
-        # 非严格模式下，即使不完全匹配也返回 True，但分数较低
-        # 完全匹配的资源分数更高，便于后续替换
         return True, score
 
     def is_perfect_match(self, file_name: str) -> bool:
         """
-        检查文件是否完全匹配所有过滤条件
-        用于判断是否需要替换已有资源
+        是否已是最优版本（用于洗版判断）
+
+        只用「通过硬过滤」还不够——1080p 在 4K 之前也能通过，
+        必须落在规则组的第一优先级层级才算完美，否则洗版会提前结束。
         """
         if not self.has_filters():
             return True
-
+        matched, score = self.match(file_name)
+        if not matched:
+            return False
+        if self._mp_enabled and (self.mp_params or self.rule_groups):
+            # 只有落在规则组第一优先级层级（MP 的 pri_order=100 → 分数 10000）才算完美
+            return score >= 10000
+        # 回退模式：沿用原语义（全部条件匹配）
         if self.quality and not re.search(self.quality, file_name, re.IGNORECASE):
             return False
         if self.resolution and not re.search(self.resolution, file_name, re.IGNORECASE):
             return False
         if self.effect and not re.search(self.effect, file_name, re.IGNORECASE):
-            return False
-        if self.framerate and not re.search(self.framerate, file_name, re.IGNORECASE):
-            return False
-        if self.bit_depth and not re.search(self.bit_depth, file_name, re.IGNORECASE):
             return False
         return True
 
@@ -193,7 +147,93 @@ class FileMatcher:
 
     # 视频文件扩展名
     VIDEO_EXTENSIONS = {'.mkv', '.mp4', '.avi', '.rmvb', '.wmv', '.flv', '.ts', '.m2ts'}
-    
+
+    @staticmethod
+    def extract_years(*names: str) -> Set[int]:
+        """
+        从文件名/资源标题中提取所有可能的年份
+
+        故意取「全部候选」而不是第一个：像《2012》《1917》《2001太空漫游》这类
+        片名本身就是年份的作品，只取第一个会把片名年份当成发行年，误判成不同作品
+
+        :param names: 候选文本（文件名、分享标题等）
+        :return: 年份集合
+        """
+        years: Set[int] = set()
+        for name in names:
+            if not name:
+                continue
+            years.update(int(m) for m in _YEAR_IN_NAME_RE.findall(str(name)))
+            if not years:
+                # 正则没找到时才回退到 MetaInfo，避免它把码率/清晰度识别成年份
+                try:
+                    meta = MetaInfo(Path(str(name)).stem)
+                    if meta.year and str(meta.year).isdigit():
+                        years.add(int(meta.year))
+                except Exception:
+                    pass
+        return years
+
+    @staticmethod
+    def guess_year(*names: str) -> Optional[int]:
+        """返回最靠前的年份候选，仅用于日志展示"""
+        years = FileMatcher.extract_years(*names)
+        return min(years) if years else None
+
+    @staticmethod
+    def _strip_title(title: str, text: str) -> str:
+        """从文本里去掉片名本身，避免《2012》《1917》这类片名年份被当成发行年"""
+        if not title or not text:
+            return text or ""
+        return re.sub(re.escape(str(title).strip()), " ", str(text), flags=re.IGNORECASE)
+
+    @staticmethod
+    def years_conflict(target_year, *names: str, target_title: str = "", tolerance: int = 1) -> bool:
+        """
+        判断资源里的年份是否与订阅年份冲突
+
+        规则：
+        1. 先剔除片名本身（《2012》《1917》这类片名即年份的作品），再提取剩余年份；
+        2. 剩余年份只要有一个落在订阅年份 ±tolerance 内，就认为可能是同一部作品；
+        3. 剔除片名后已无年份 → 不作判定（放行），交给后续识别兜底。
+
+        :param target_year: 订阅年份（如 "2026"）
+        :param names: 资源标题/文件名
+        :param target_title: 订阅片名，用于剔除片名自带的年份
+        :param tolerance: 允许的年份误差（制作年/上映年常差 1 年）
+        :return: True 表示明显是另一部作品
+        """
+        if not target_year:
+            return False
+        try:
+            target = int(str(target_year)[:4])
+        except (TypeError, ValueError):
+            return False
+
+        stripped = [FileMatcher._strip_title(target_title, name) for name in names if name]
+        years = FileMatcher.extract_years(*stripped) if stripped else set()
+        if not years:
+            # 剩下的年份只可能来自片名本身，不据此判定
+            return False
+        return not any(abs(year - target) <= tolerance for year in years)
+
+    @staticmethod
+    def is_sequel_variant(target_title: str, resource_title: str) -> bool:
+        """
+        判断资源标题是否为「正片 + 续集号」的其它作品
+
+        例：订阅《街头霸王》而资源为《街头霸王2》→ True；
+            《名侦探柯南》与《名侦探柯南2024剧场版》、《街头霸王 4K》不算续集 → False
+
+        :param target_title: 订阅标题
+        :param resource_title: 资源标题
+        :return: 是否疑似续集
+        """
+        if not target_title or not resource_title:
+            return False
+        pattern = re.escape(str(target_title).strip()) + r'\s*[（(\[【:：]?\s*[2-9](?![0-9A-Za-z])'
+        return bool(re.search(pattern, str(resource_title), re.IGNORECASE))
+
     @staticmethod
     def _contains_other_season(file_name: str, target_season: int) -> bool:
         """
@@ -421,7 +461,10 @@ class FileMatcher:
         files: List[dict],
         title: str,
         min_size_mb: int = 500,
-        subscribe_filter: 'SubscribeFilter' = None
+        subscribe_filter: 'SubscribeFilter' = None,
+        year=None,
+        source_title: str = "",
+        year_tolerance: int = 1
     ) -> Optional[dict]:
         """
         匹配电影文件（查找最大的视频文件）
@@ -430,6 +473,9 @@ class FileMatcher:
         :param title: 电影标题
         :param min_size_mb: 最小文件大小（MB），用于过滤小文件
         :param subscribe_filter: 订阅过滤条件（质量、分辨率、特效）
+        :param year: 订阅年份，用于剔除同名片（如 2026 订阅匹配到 1994 版本）
+        :param source_title: 分享标题，作为年份/续集的补充线索
+        :param year_tolerance: 允许的年份误差
         :return: 匹配的文件信息
         """
         # 候选列表：(file, filter_score)
@@ -456,6 +502,14 @@ class FileMatcher:
                 # 检查文件大小
                 file_size = file.get("size", 0)
                 if file_size < min_size_bytes:
+                    continue
+
+                # 年份校验：文件名/分享标题年份与订阅年份明显不符 → 不是同一部作品
+                if FileMatcher.years_conflict(year, file_name, source_title,
+                                              target_title=title, tolerance=year_tolerance):
+                    logger.info(
+                        f"电影文件 {file_name} 年份与订阅年份 {year} 不符"
+                        f"（识别到 {sorted(FileMatcher.extract_years(file_name, source_title))}），跳过")
                     continue
 
                 # 应用订阅过滤条件

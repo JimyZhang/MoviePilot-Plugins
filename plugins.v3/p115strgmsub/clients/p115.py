@@ -9,14 +9,68 @@ from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Any, Tuple, Callable
 
 from app.log import logger
-try:
-    from p115client import P115Client, check_response
-    from p115client.util import share_extract_payload
-    from p115client.tool.iterdir import share_iterdir
+
+# 依赖延迟加载：MoviePilot 更新镜像重建容器后，插件可能在 pip 装回 p115client 之前
+# 就被导入。此前的写法把 ImportError 固化在模块级常量里，之后即使依赖装好也不会重试，
+# 表现为「115 Cookie 可能已过期」的误报。这里改为可重试的惰性导入。
+P115_AVAILABLE = False
+P115Client: Optional[Any] = None
+check_response: Optional[Callable] = None
+share_extract_payload: Optional[Callable] = None
+share_iterdir: Optional[Callable] = None
+
+_P115_LOADED = False
+_P115_IMPORT_ERROR = ""
+
+
+def ensure_p115_available(force: bool = False) -> bool:
+    """
+    惰性导入 p115client，失败不固化，下次调用会重试
+
+    :param force: 强制重新校验（例如依赖刚被安装完成）
+    :return: 依赖是否可用
+    """
+    global P115_AVAILABLE, P115Client, check_response
+    global share_extract_payload, share_iterdir
+    global _P115_LOADED, _P115_IMPORT_ERROR
+
+    if _P115_LOADED and not force:
+        return True
+
+    try:
+        from p115client import P115Client as _P115Client
+        from p115client import check_response as _check_response
+        from p115client.util import share_extract_payload as _share_extract_payload
+        from p115client.tool.iterdir import share_iterdir as _share_iterdir
+    except ImportError as e:
+        _P115_LOADED = False
+        P115_AVAILABLE = False
+        reason = f"{type(e).__name__}: {e}"
+        # 依赖安装窗口期内会被反复调用，同一条原因只告警一次，避免刷屏
+        if reason != _P115_IMPORT_ERROR:
+            _P115_IMPORT_ERROR = reason
+            logger.warning(f"p115client 依赖暂不可用，稍后自动重试（{reason}）")
+        return False
+
+    P115Client = _P115Client
+    check_response = _check_response
+    share_extract_payload = _share_extract_payload
+    share_iterdir = _share_iterdir
     P115_AVAILABLE = True
-except ImportError:
-    P115_AVAILABLE = False
-    logger.warning("p115client 未安装，115网盘功能不可用，请安装: pip install p115client")
+    _P115_LOADED = True
+    _P115_IMPORT_ERROR = ""
+    return True
+
+
+def p115_unavailable_reason() -> str:
+    """返回依赖不可用的原因，可用时返回空串"""
+    if P115_AVAILABLE:
+        return ""
+    return _P115_IMPORT_ERROR or "p115client 未安装"
+
+
+# 首次导入时先尝试一次（失败不影响插件加载，后续调用会继续重试）
+ensure_p115_available()
 
 
 @dataclass
@@ -33,6 +87,7 @@ class ShareLinkStatus:
     error_code: int = 0                 # 错误码（0 表示无错误）
     error_message: str = ""             # 错误信息
     file_count: int = 0                 # 分享中的文件数量
+    share_size: int = 0                 # 分享总大小（字节）
     share_info: Dict[str, Any] = field(default_factory=dict)  # 分享详情
 
     @property
@@ -56,6 +111,11 @@ class RateLimiter:
     API 请求速率限制器
     确保请求之间有最小间隔，并添加随机抖动避免触发风控
     """
+
+    # 单次列目录最多读取的条目数（跨递归共享），防止超大合集分享卡死线程
+    MAX_SHARE_ITEMS: int = 3000
+    # 单个分享的体积上限（字节）：超过视为整包合集，直接跳过不遍历
+    MAX_SHARE_SIZE: int = 500 * 1024 ** 3
 
     def __init__(self, min_interval: float = 1.5, jitter_ratio: float = 0.3):
         """
@@ -220,11 +280,38 @@ class P115ClientManager:
         # 分享信息缓存（URL -> {share_code, receive_code}）
         self._share_info_cache: Dict[str, Dict[str, str]] = {}
 
-        if P115_AVAILABLE and cookies:
-            try:
-                self.client = P115Client(cookies, app="web")
-            except Exception as e:
-                logger.error(f"初始化 P115Client 失败: {e}")
+        if cookies:
+            self._try_init_client()
+
+    def _try_init_client(self) -> bool:
+        """
+        依赖就绪时创建 115 客户端
+
+        启动阶段依赖可能还没装好，此时 client 为 None；每次检查登录前都会重新尝试，
+        依赖装好后本轮定时任务即可自愈，不必重启容器。
+        """
+        if self.client is not None:
+            return True
+        if not self.cookies:
+            return False
+        if not ensure_p115_available():
+            return False
+        try:
+            self.client = P115Client(self.cookies, app="web")
+            logger.info("p115client 依赖已就绪，115 客户端已建立")
+            return True
+        except Exception as e:
+            logger.error(f"初始化 P115Client 失败: {e}")
+            return False
+
+    @property
+    def unavailable_reason(self) -> str:
+        """客户端不可用时的原因，可用时返回空串"""
+        if self.client is not None:
+            return ""
+        if not self.cookies:
+            return "未配置 115 Cookie"
+        return p115_unavailable_reason()
 
     def _rate_limited_call(self, func: Callable, *args, **kwargs):
         """
@@ -238,7 +325,7 @@ class P115ClientManager:
 
     def check_login(self) -> bool:
         """检查登录状态"""
-        if not self.client:
+        if not self._try_init_client():
             return False
 
         try:
@@ -365,7 +452,7 @@ class P115ClientManager:
         :param url: 115 分享链接
         :return: {"share_code": ..., "receive_code": ...}
         """
-        if not P115_AVAILABLE:
+        if not ensure_p115_available():
             return {}
 
         # 检查缓存
@@ -435,8 +522,13 @@ class P115ClientManager:
                 file_list = data.get("list", [])
 
                 status.file_count = int(data.get("count", len(file_list)))
+                try:
+                    status.share_size = int(share_info.get("file_size") or 0)
+                except (TypeError, ValueError):
+                    status.share_size = 0
                 status.share_info = {
                     "share_title": share_info.get("share_title", ""),
+                    "file_size": status.share_size,
                     "share_state": share_info.get("share_state", ""),
                     "file_count": status.file_count,
                     "create_time": share_info.get("create_time", ""),
@@ -526,11 +618,19 @@ class P115ClientManager:
             cid: int = 0,
             depth: int = 1,
             max_depth: int = 3,
-            target_season: int = None
+            target_season: int = None,
+            budget: Optional[list] = None
     ) -> List[dict]:
-        """递归列出分享文件（带速率限制和季数过滤优化）"""
+        """
+        递归列出分享文件（带速率限制、季数过滤与总条目预算）
+
+        budget 是跨递归共享的计数器 [已读取条目数, 上限]，
+        超过上限立即停止，避免「171T 原盘合集」这类超大分享把线程卡死。
+        """
         if depth > max_depth:
             return []
+        if budget is None:
+            budget = [0, self.MAX_SHARE_ITEMS]
 
         files = []
         try:
@@ -547,6 +647,12 @@ class P115ClientManager:
             )
 
             for item in iterator:
+                budget[0] += 1
+                if budget[0] > budget[1]:
+                    logger.warning(
+                        f"分享条目超过上限 {budget[1]}，停止继续遍历（该分享可能是超大合集）"
+                    )
+                    return files
                 file_info = {
                     "id": str(item.get("id", "")),
                     "name": item.get("name", ""),
@@ -582,7 +688,8 @@ class P115ClientManager:
                         cid=sub_cid,
                         depth=depth + 1,
                         max_depth=max_depth,
-                        target_season=target_season
+                        target_season=target_season,
+                        budget=budget,
                     )
                     file_info["children"] = children
 
@@ -883,12 +990,43 @@ class P115ClientManager:
 
         return False
 
+    @staticmethod
+    def _normalize_fs_item(item: dict) -> dict:
+        """
+        统一 115 目录列表项字段
+
+        115 原始接口返回 n / fc / s / cid / fid，插件内部按 name / is_dir / size 使用，
+        这里做一次双向兼容，避免上层拿到的是原始字段而判断全部落空。
+        """
+        raw = dict(item or {})
+        name = raw.get("name") or raw.get("n") or ""
+        if "fc" in raw:
+            # 115：fc=0 表示文件夹，非 0 表示文件
+            is_dir = not bool(raw.get("fc"))
+        else:
+            is_dir = bool(raw.get("is_dir"))
+        size = raw.get("size")
+        if size is None:
+            size = raw.get("s") or 0
+        normalized = {
+            "name": name,
+            "is_dir": is_dir,
+            "size": size,
+            "cid": raw.get("cid") or 0,
+            "fid": raw.get("fid") or 0,
+            "raw": raw,
+        }
+        # 保留原始字段，调用方若依赖 115 原生键仍可取到
+        for key, value in raw.items():
+            normalized.setdefault(key, value)
+        return normalized
+
     def list_files(self, path: str) -> List[dict]:
         """
         列出指定路径下的文件
 
         :param path: 目录路径
-        :return: 文件列表
+        :return: 文件列表（已统一 name / is_dir / size 字段）
         """
         if not self.client:
             return []
@@ -900,9 +1038,9 @@ class P115ClientManager:
         try:
             self.rate_limiter.wait()
             self._api_call_count += 1
-            resp = self.client.fs_files({"cid": cid, "limit": 1000})
+            resp = self.client.fs_files({"cid": cid, "limit": 1000, "show_dir": 1})
             if resp.get("state"):
-                return resp.get("data", [])
+                return [self._normalize_fs_item(item) for item in (resp.get("data") or [])]
             return []
         except Exception as e:
             logger.error(f"列出文件失败: {e}")
@@ -917,10 +1055,10 @@ class P115ClientManager:
         """
         files = self.list_files(path)
 
-        # 过滤出目录（fid=0 表示目录）
+        # 过滤出目录（list_files 已统一 is_dir 字段）
         directories = []
         for f in files:
-            if f.get("fid") == 0:  # 是目录
+            if f.get("is_dir"):
                 dir_name = f.get("name", "")
                 dir_path = f"{path.rstrip('/')}/{dir_name}" if path != "/" else f"/{dir_name}"
                 directories.append({
@@ -947,44 +1085,3 @@ class P115ClientManager:
     def reset_api_call_count(self):
         """重置 API 调用计数器"""
         self._api_call_count = 0
-
-    def delete_file(self, file_id: int) -> bool:
-        """删除115文件（移入回收站）
-
-        实测验证：p115client 的 fs_delete 调用 POST /rb/delete，
-        删除后文件会出现在回收站（recyclebin_list 可查），并非永久删除。
-        真正清空回收站的是 recyclebin_clean（/rb/secret_del），切勿误用。
-
-        :param file_id: 文件ID
-        :return: 是否成功
-        """
-        if not self.client:
-            return False
-        try:
-            self.rate_limiter.wait()
-            self._api_call_count += 1
-            resp = self.client.fs_delete(file_id)
-            if resp and resp.get("state"):
-                return True
-            logger.warning(f"删除115文件失败(移入回收站): {resp}")
-            return False
-        except Exception as e:
-            logger.error(f"删除115文件异常: {e}")
-            return False
-
-    def find_file_in_dir(self, dir_path: str, filename: str) -> Optional[dict]:
-        """在指定115目录下查找文件名匹配的文件
-
-        :param dir_path: 115目录路径
-        :param filename: 要查找的文件名（不含ext）
-        :return: 匹配的文件信息dict，未找到返回None
-        """
-        files = self.list_files(dir_path)
-        MEDIA_EXTS = {'.mkv', '.mp4', '.ts', '.avi', '.mov', '.wmv', '.flv', '.webm', '.iso', '.m2ts'}
-        for f in files:
-            fname = f.get("name", "")
-            name_no_ext = fname.rsplit('.', 1)[0] if '.' in fname else fname
-            ext = f".{fname.rsplit('.', 1)[-1].lower()}" if '.' in fname else ""
-            if name_no_ext == filename and ext in MEDIA_EXTS:
-                return f
-        return None

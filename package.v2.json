@@ -27,19 +27,5 @@
             "v1.0.20": "修复callback_data格式兼容主程序",
             "v1.0.0": "首次发布，支持从 BTSOW 搜索磁力并添加到 115 离线下载"
         }
-    },
-    "p115cloudsub": {
-        "name": "115网盘订阅追更V2",
-        "description": "结合MoviePilot订阅功能，自动搜索115网盘资源并转存缺失剧集。",
-        "labels": "订阅,115网盘",
-        "version": "1.8.0",
-        "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png",
-        "author": "jojo",
-        "level": 1,
-        "history": {
-            "v1.0.0": "1. 更新115依赖",
-            "v1.7.4": "原 p115strgmsub 最终版本（HDHive 时代）",
-            "v1.8.0": "1. 插件改名 p115cloudsub（原 p115strgmsub），首次启动自动迁移旧配置与历史数据<br>2. 移除 HDHive 搜索源（含积分解锁与 .so 扩展），默认优先级 Nullbr &gt; PanSou &gt; TG<br>3. TG 代理可配置（tg_proxy，留空回退全局 PROXY），移除硬编码代理<br>4. 模块化拆分：core（站点接管/TG转发/规则注册/重评分）+ handlers（搜索/同步/洗版/守护）"
-        }
     }
 }

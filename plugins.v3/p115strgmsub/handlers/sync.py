@@ -1,31 +1,49 @@
 """
-同步处理模块（门面）
-
-职责：
-1. 电影订阅普通转存：搜索 115 资源 → 匹配 → 转存 → 完结订阅
-2. 电视剧订阅普通转存：按源迭代搜索缺失集数 → 批量转存 → 更新订阅状态
-3. 洗版转存/扫描/延迟删除（UpgradeHandler）与集数守护（GuardianHandler）的委托入口
-
-洗版与普通转存的相互回退通过 UpgradeHandler 构造注入的回调解耦，避免循环依赖。
+同步处理模块
+负责核心的同步逻辑：处理电影订阅、处理电视剧订阅
 """
 import datetime
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import List, Dict, Any, Set, Optional, Callable
 
-from app.chain.download import DownloadChain
+from app.core.config import global_vars
 from app.core.metainfo import MetaInfo
-from app.db.downloadhistory_oper import DownloadHistoryOper
+from app.chain.download import DownloadChain
+from app.db import SessionFactory
 from app.db.subscribe_oper import SubscribeOper
+from app.db.downloadhistory_oper import DownloadHistoryOper
 from app.log import logger
 from app.schemas import MediaInfo
-from app.schemas.types import MediaType
+from app.schemas.types import MediaType, NotificationType
 from app.utils.string import StringUtils
 
-from ..utils import FileMatcher
-from .common import build_subscribe_filter, normalize_patterns
-from .guardian import GuardianHandler
+from ..utils import FileMatcher, SubscribeFilter, name_rank, mp_filter
 from .search import SearchHandler
 from .subscribe import SubscribeHandler
-from .upgrade import UpgradeHandler
+
+
+def resolve_no_exists_season_info(no_exists: Optional[Dict[Any, Dict[int, Any]]],
+                                  tmdb_id: Any = None,
+                                  douban_id: Any = None) -> Dict[int, Any]:
+    """
+    从 get_no_exists_info 返回的字典中定位当前媒体的季集信息。
+
+    V3 的 no_exists 键为来源前缀格式（如 "tmdb:95350"），旧版为裸 tmdb/douban id。
+    依次尝试裸 id、字符串 id、来源前缀键；若字典只有一个键则直接取用兜底，
+    避免键格式再次变化导致整季被误判为"没有缺失"。
+    """
+    if not no_exists:
+        return {}
+    candidate_keys = []
+    if tmdb_id:
+        candidate_keys += [tmdb_id, str(tmdb_id), f"tmdb:{tmdb_id}"]
+    if douban_id:
+        candidate_keys += [douban_id, str(douban_id), f"douban:{douban_id}"]
+    for k in candidate_keys:
+        if k in no_exists:
+            return no_exists[k] or {}
+    if len(no_exists) == 1:
+        return next(iter(no_exists.values())) or {}
+    return {}
 
 
 class SyncHandler:
@@ -39,21 +57,15 @@ class SyncHandler:
         chain,
         save_path: str,
         movie_save_path: str,
-        max_transfer_per_sync: int,
-        batch_size: int,
-        skip_other_season_dirs: bool,
-        notify: bool,
-        post_message_func: Optional[Callable],
-        get_data_func: Optional[Callable],
-        save_data_func: Optional[Callable],
-        auto_best_version: bool,
-        upgrade_threshold: int,
-        cloud_tv_local_dir: str,
-        cloud_tv_remote_dir: str,
-        frame_rate_pattern: str,
-        bit_rate_pattern: str,
-        vivid_pattern: str,
-        hq_pattern: str,
+        max_transfer_per_sync: int = 50,
+        batch_size: int = 20,
+        skip_other_season_dirs: bool = True,
+        notify: bool = False,
+        post_message_func: Callable = None,
+        get_data_func: Callable = None,
+        save_data_func: Callable = None,
+        exclude_disc_images: bool = True,
+        systemconfig: Any = None
     ):
         """
         初始化同步处理器
@@ -69,16 +81,10 @@ class SyncHandler:
         :param skip_other_season_dirs: 跳过其他季目录
         :param notify: 是否发送通知
         :param post_message_func: 发送消息的函数
-        :param get_data_func: 读取插件数据的函数（延迟删除队列清理）
-        :param save_data_func: 保存插件数据的函数（延迟删除队列清理）
-        :param auto_best_version: 自动开启原生洗版
-        :param upgrade_threshold: 洗版升级最小分差
-        :param cloud_tv_local_dir: 本地电视剧strm根目录（洗版删除映射用）
-        :param cloud_tv_remote_dir: 115网盘电视剧目录
-        :param frame_rate_pattern: 帧率正则，匹配加 100 分
-        :param bit_rate_pattern: 比特深度正则，匹配加 100 分
-        :param vivid_pattern: HDR Vivid 加分正则
-        :param hq_pattern: 高码率加分正则
+        :param get_data_func: 获取数据的函数
+        :param save_data_func: 保存数据的函数
+        :param exclude_disc_images: 是否在整理时排除原盘/蓝光镜像
+        :param systemconfig: 插件基类的系统配置对象（读取过滤规则组用）
         """
         self._p115_manager = p115_manager
         self._search_handler = search_handler
@@ -91,45 +97,81 @@ class SyncHandler:
         self._skip_other_season_dirs = skip_other_season_dirs
         self._notify = notify
         self._post_message = post_message_func
+        self._get_data = get_data_func
+        self._save_data = save_data_func
+        self._exclude_disc_images = exclude_disc_images
+        self._system_config = systemconfig
 
-        # 评分正则空值兜底
-        patterns = normalize_patterns(frame_rate_pattern, bit_rate_pattern, vivid_pattern, hq_pattern)
-        self._frame_rate_pattern = patterns["frame_rate"]
-        self._bit_depth_pattern = patterns["bit_depth"]
-        self._vivid_pattern = patterns["vivid"]
-        self._hq_pattern = patterns["hq"]
+    def _drop_disc_images(self, share_files: List[Dict]) -> List[Dict]:
+        """
+        剔除原盘 / 蓝光镜像文件（REMUX、BDMV、ISO、m2ts 等）
 
-        # 洗版处理器：本地无 strm 时回退普通转存（注入回调解耦双向调用）
-        self._upgrade_handler = UpgradeHandler(
-            p115_manager=p115_manager,
-            search_handler=search_handler,
-            chain=chain,
-            save_path=save_path,
-            max_transfer_per_sync=max_transfer_per_sync,
-            batch_size=batch_size,
-            skip_other_season_dirs=skip_other_season_dirs,
-            notify=notify,
-            post_message_func=post_message_func,
-            get_data_func=get_data_func,
-            save_data_func=save_data_func,
-            auto_best_version=auto_best_version,
-            upgrade_threshold=upgrade_threshold,
-            cloud_tv_local_dir=cloud_tv_local_dir,
-            cloud_tv_remote_dir=cloud_tv_remote_dir,
-            frame_rate_pattern=self._frame_rate_pattern,
-            bit_depth_pattern=self._bit_depth_pattern,
-            vivid_pattern=self._vivid_pattern,
-            hq_pattern=self._hq_pattern,
-            normal_process_func=self.process_tv_subscribe,
-        )
+        这类资源体积巨大且不符合整理入库要求，按「原盘不要」的统一口径过滤。
+        """
+        if not self._exclude_disc_images or not share_files:
+            return share_files
+        kept: List[Dict] = []
+        dropped = 0
+        for item in share_files:
+            name = item.get("name") or ""
+            path = item.get("path") or ""
+            if name_rank.is_disc_image(name, path):
+                dropped += 1
+                continue
+            kept.append(item)
+        if dropped:
+            logger.info(f"已排除 {dropped} 个原盘/镜像文件（{len(kept)} 个保留）")
+        return kept
 
-        # 集数守护处理器
-        self._guardian_handler = GuardianHandler(
-            chain=chain,
-            subscribe_handler=subscribe_handler,
-            save_path=save_path,
-            post_message_func=post_message_func,
-        )
+    def _skip_oversize_share(self, share_status, share_url: str) -> bool:
+        """
+        分享体积过大时跳过
+
+        115 上有很多「171T UHD 原盘合集」这类整包分享，里面确实含目标影片，
+        但逐层遍历会耗尽时间并长期占用同步锁，因此超过阈值直接放弃。
+        """
+        limit = getattr(self._p115_manager, "MAX_SHARE_SIZE", 500 * 1024 ** 3)
+        size = int(getattr(share_status, "share_size", 0) or 0)
+        if size and size > limit:
+            logger.warning(
+                f"分享体积 {size / 1024 ** 3:.1f}GB 超过上限 {limit / 1024 ** 3:.0f}GB，"
+                f"判定为整包合集，跳过：{share_url}"
+            )
+            return True
+        return False
+
+    @staticmethod
+    def _mark_current_priority(subscribe, is_best_version: bool, subscribe_filter) -> None:
+        """
+        把本次入库资源在规则组中的优先级写回订阅
+
+        MP 判断电影洗版是否完成只看 subscribe.current_priority == 100，
+        而这个值原本由 MP 的下载链写入；插件走的是 115 转存，必须自己补上，
+        否则洗版订阅永远「继续洗版」。
+
+        这里按「规则组任意梯队命中即毕业」的口径统一记 100：
+        梯队顺序仍由规则组决定（选片时优先级高的分数更高），只是不再要求必须命中第一层。
+        """
+        if not is_best_version:
+            return
+        pri_order = getattr(subscribe_filter, "last_pri_order", None)
+        if pri_order is None:
+            logger.info("洗版优先级：本次没有拿到规则组层级，跳过写入")
+            return
+        try:
+            from app.db.subscribe_oper import SubscribeOper
+
+            pri_order = max(0, min(100, int(pri_order)))
+            tier = 100 - pri_order + 1
+            # 如实记录 MP 给出的规则组优先级，是否毕业完全交给 MP 自己的判定
+            SubscribeOper().update(subscribe.id, {"current_priority": pri_order})
+            try:
+                subscribe.current_priority = pri_order
+            except Exception:
+                pass
+            logger.info(f"洗版优先级已写入：规则组第 {tier} 层（current_priority={pri_order}）")
+        except Exception as e:
+            logger.warning(f"写入洗版优先级失败：{e}")
 
     def process_movie_subscribe(
         self,
@@ -149,6 +191,16 @@ class SyncHandler:
         """
         try:
             logger.info(f"处理电影订阅：{subscribe.name} ({subscribe.year})")
+
+            # 加载该订阅的历史积分花费（优先使用 source-native identity 作为唯一标识）
+            media_source = getattr(subscribe, "media_source", None)
+            media_id = getattr(subscribe, "media_id", None)
+            if media_source and media_id:
+                sub_key = f"{media_source}_{media_id}_movie"
+            else:
+                sub_key = f"{subscribe.name}_movie"
+            if hasattr(self._search_handler, 'reset_sub_spent_points'):
+                self._search_handler.reset_sub_spent_points(sub_key)
 
             # 检查历史记录是否已成功转存
             movie_history_score = -1  # -1 表示未转存过
@@ -182,8 +234,8 @@ class SyncHandler:
             mediainfo: MediaInfo = self._chain.recognize_media(
                 meta=meta,
                 mtype=MediaType.MOVIE,
-                tmdbid=subscribe.tmdbid,
-                doubanid=subscribe.doubanid,
+                media_source=media_source,
+                media_id=media_id,
                 cache=True
             )
             if not mediainfo:
@@ -202,17 +254,22 @@ class SyncHandler:
 
             logger.info(f"找到 {len(p115_results)} 个 115 网盘资源")
 
-            # 创建订阅过滤条件（exclude/filter 是硬拒绝：命中即丢弃）
-            subscribe_filter = build_subscribe_filter(
-                subscribe,
-                self._frame_rate_pattern,
-                self._bit_depth_pattern,
-                self._vivid_pattern,
-                self._hq_pattern,
+            # 创建订阅过滤条件
+            subscribe_filter = SubscribeFilter(
+                quality=subscribe.quality,
+                resolution=subscribe.resolution,
+                effect=subscribe.effect,
                 strict=not is_best_version,
+                mediainfo=mediainfo,
+                mp_params=mp_filter.build_filter_params(subscribe),
+                rule_groups=mp_filter.resolve_rule_groups(subscribe, is_best_version, self._system_config),
             )
             if subscribe_filter.has_filters():
-                mode_text = "洗版模式" if is_best_version else "严格模式"
+                mode_text = "洗版模式" if is_best_version else "订阅模式"
+                logger.info(
+                    f"{mediainfo.title} 过滤口径："
+                    + mp_filter.describe(subscribe, is_best_version, self._system_config)
+                )
                 logger.info(f"电影 {subscribe.name} 过滤条件({mode_text}) - 质量: {subscribe.quality}, 分辨率: {subscribe.resolution}, 特效: {subscribe.effect}")
 
             # 遍历搜索结果，尝试找到并转存电影
@@ -223,6 +280,23 @@ class SyncHandler:
 
                 share_url = resource.get("url", "")
                 resource_title = resource.get("title", "")
+
+                # 检查是否是刚搜索出尚未真正解锁的延期解锁资源（HDHive / RE0），按资源来源分发到对应客户端
+                if resource.get("need_unlock") and not share_url:
+                    slug = resource.get("slug")
+                    if slug:
+                        logger.info(f"遇到需要解锁的收费资源 {resource_title} (slug: {slug})，尝试消耗积分解锁...")
+                        unlocked_url = self._search_handler.unlock_resource(
+                            source=resource.get("source", "hdhive"), slug=slug,
+                            unlock_points=resource.get("unlock_points", 0)
+                        )
+                        if not unlocked_url:
+                            logger.error(f"未能解锁收费资源: {resource_title}")
+                            continue
+                        share_url = unlocked_url
+                        # 更新当前字典以便历史存入或下次能沿用这个 url
+                        resource["url"] = share_url
+                        resource["need_unlock"] = False
 
                 if not share_url:
                     continue
@@ -235,16 +309,21 @@ class SyncHandler:
                     if not share_status.is_valid:
                         logger.warning(f"分享链接无效：{share_url}，原因：{share_status.status_text}")
                         continue
+                    if self._skip_oversize_share(share_status, share_url):
+                        continue
 
                     share_files = self._p115_manager.list_share_files(share_url)
+                    share_files = self._drop_disc_images(share_files)
                     if not share_files:
                         logger.info(f"分享链接无内容：{share_url}")
                         continue
 
-                    # 匹配电影文件
+                    # 匹配电影文件（传入订阅年份，避免同名片/续集被当成目标影片）
                     matched_file = FileMatcher.match_movie_file(
                         share_files, mediainfo.title,
-                        subscribe_filter=subscribe_filter
+                        subscribe_filter=subscribe_filter,
+                        year=mediainfo.year,
+                        source_title=resource_title
                     )
 
                     if matched_file:
@@ -321,7 +400,7 @@ class SyncHandler:
                                     torrent_name=resource_title,
                                     torrent_description=file_name,
                                     torrent_site="115网盘",
-                                    username="P115CloudSub",
+                                    username="P115StrgmSub",
                                     date=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                                     note={"source": f"Subscribe|{subscribe.name}", "share_url": share_url}
                                 )
@@ -329,12 +408,18 @@ class SyncHandler:
                             except Exception as e:
                                 logger.warning(f"记录下载历史失败：{e}")
 
+                            # 先写回洗版优先级，再让 MP 判定是否完成
+                            self._mark_current_priority(subscribe, is_best_version, subscribe_filter)
+
                             # 电影转存成功后完成订阅
                             self._subscribe_handler.check_and_finish_subscribe(
                                 subscribe=subscribe,
                                 mediainfo=mediainfo,
                                 success_episodes=[1]
                             )
+                            # 订阅完成，清除该订阅的历史积分记录
+                            if hasattr(self._search_handler, 'clear_sub_points'):
+                                self._search_handler.clear_sub_points(sub_key)
                         else:
                             logger.error(f"转存失败：{mediainfo.title}")
 
@@ -366,23 +451,26 @@ class SyncHandler:
         :return: 更新后的转存数量
         """
         try:
-            # 洗版模式派发到独立转存逻辑
-            if bool(subscribe.best_version):
-                return self._upgrade_handler.process_tv_subscribe_upgrade(
-                    subscribe=subscribe,
-                    history=history,
-                    transfer_details=transfer_details,
-                    transferred_count=transferred_count,
-                    exclude_ids=exclude_ids
-                )
-
             logger.info(f"订阅信息：{subscribe.name}，开始集数：{subscribe.start_episode}, 总集数：{subscribe.total_episode}, 缺失集数：{subscribe.lack_episode}")
             logger.info(f"处理订阅：{subscribe.name} (S{subscribe.season or 1})")
 
-            # 早期检查：如果订阅显示没有缺失集数，跳过处理
+            # 加载该订阅的历史积分花费（优先使用 source-native identity + 季数作为唯一标识）
+            media_source = getattr(subscribe, "media_source", None)
+            media_id = getattr(subscribe, "media_id", None)
+            if media_source and media_id:
+                sub_key = f"{media_source}_{media_id}_S{subscribe.season or 1}"
+            else:
+                sub_key = f"{subscribe.name}_S{subscribe.season or 1}"
+            if hasattr(self._search_handler, 'reset_sub_spent_points'):
+                self._search_handler.reset_sub_spent_points(sub_key)
+
+            # v1.5.8：lack_episode 可能是未对账的陈旧值（删除剧集/重置订阅后 MoviePilot 不会回写），
+            # 因此不再据此直接跳过，改为继续查询媒体库真实缺失情况，并在下面顺带校准该字段。
             if subscribe.lack_episode == 0:
-                logger.info(f"{subscribe.name} S{subscribe.season or 1} 订阅显示媒体库已完整(lack_episode=0)，跳过")
-                return transferred_count
+                logger.info(
+                    f"{subscribe.name} S{subscribe.season or 1} 订阅记录显示已完整(lack_episode=0)，"
+                    f"仍继续核对媒体库（该字段可能未与影视库对账）"
+                )
 
             # 生成元数据
             meta = MetaInfo(subscribe.name)
@@ -394,8 +482,8 @@ class SyncHandler:
             mediainfo: MediaInfo = self._chain.recognize_media(
                 meta=meta,
                 mtype=MediaType.TV,
-                tmdbid=subscribe.tmdbid,
-                doubanid=subscribe.doubanid,
+                media_source=media_source,
+                media_id=media_id,
                 cache=True
             )
 
@@ -426,25 +514,46 @@ class SyncHandler:
                     self._subscribe_handler.check_and_finish_subscribe(
                         subscribe=subscribe,
                         mediainfo=mediainfo,
-                        success_episodes=all_episodes
+                        success_episodes=all_episodes,
+                        library_lack=0
                     )
                 elif subscribe.lack_episode != 0:
                     SubscribeOper().update(subscribe.id, {"lack_episode": 0})
+                # 订阅已完整，清除历史积分记录
+                if hasattr(self._search_handler, 'clear_sub_points'):
+                    self._search_handler.clear_sub_points(sub_key)
                 return transferred_count
 
             # 获取缺失的集数列表
             season = meta.begin_season or 1
             missing_episodes = []
-            mediakey = mediainfo.tmdb_id or mediainfo.douban_id
 
-            if no_exists and mediakey:
-                season_info = no_exists.get(mediakey, {})
+            # v1.5.7：V3 的 no_exists 键已改为来源前缀格式（如 "tmdb:95350"），
+            # 裸 tmdb/douban id 直接 .get() 会落空导致整季被误判为"没有缺失"
+            season_info = resolve_no_exists_season_info(
+                no_exists,
+                tmdb_id=mediainfo.tmdb_id,
+                douban_id=mediainfo.douban_id,
+            )
+
+            if season_info:
                 not_exist_info = season_info.get(season)
                 if not_exist_info:
                     missing_episodes = not_exist_info.episodes or []
                     if not missing_episodes and not_exist_info.total_episode:
                         start_ep = not_exist_info.start_episode or 1
                         missing_episodes = list(range(start_ep, not_exist_info.total_episode + 1))
+
+            # v1.5.8：以媒体库真实缺失集数校准订阅进度（删除剧集/重置订阅后也能自动纠正显示）
+            # 仅在确实取到媒体库缺失数据时才校准，避免键匹配失败等情况把未知状态写成 0
+            library_lack = None
+            if season_info:
+                library_lack = len(missing_episodes) if missing_episodes else 0
+                self._subscribe_handler.sync_lack_episode_with_library(
+                    subscribe=subscribe,
+                    library_lack=library_lack,
+                    season=season
+                )
 
             if not missing_episodes:
                 logger.info(f"{mediainfo.title_year} S{season} 没有缺失剧集信息")
@@ -457,13 +566,28 @@ class SyncHandler:
                 if len(missing_episodes) < original_count:
                     logger.info(f"根据订阅设置，过滤掉小于 {subscribe.start_episode} 的剧集")
 
-            # 普通追更（非洗版）：从历史记录中排除已成功转存的集数
+            # best_version=1 表示开启洗版
+            is_best_version = bool(subscribe.best_version)
+
+            # 从历史记录中排除已成功转存的集数
             transferred_episodes = set()
+            episode_history_scores: Dict[int, int] = {}
             for h in history:
                 if (h.get("title") == mediainfo.title
                         and h.get("season") == season
                         and h.get("status") == "成功"):
-                    transferred_episodes.add(h.get("episode"))
+                    ep = h.get("episode")
+                    score = h.get("filter_score", 0)
+                    perfect = h.get("perfect_match", False)
+
+                    if not is_best_version:
+                        transferred_episodes.add(ep)
+                    else:
+                        if perfect:
+                            transferred_episodes.add(ep)
+                        else:
+                            if ep not in episode_history_scores or score > episode_history_scores[ep]:
+                                episode_history_scores[ep] = score
 
             # 构建转存路径（标题 + 年份，格式如 "权力的游戏 (2011)"）
             show_folder = f"{mediainfo.title} ({mediainfo.year})" if mediainfo.year else mediainfo.title
@@ -476,6 +600,13 @@ class SyncHandler:
 
             # 合并已存在的集数
             all_existing = transferred_episodes | existing_episodes_in_cloud
+
+            # 洗版模式下，需要升级的集数不应该被排除
+            if is_best_version and episode_history_scores:
+                episodes_to_upgrade = set(episode_history_scores.keys())
+                all_existing = all_existing - episodes_to_upgrade
+                if episodes_to_upgrade:
+                    logger.info(f"{mediainfo.title_year} S{season} 洗版模式：{len(episodes_to_upgrade)} 集待升级")
 
             if all_existing:
                 missing_episodes = [ep for ep in missing_episodes if ep not in all_existing]
@@ -491,11 +622,15 @@ class SyncHandler:
                     self._subscribe_handler.check_and_finish_subscribe(
                         subscribe=subscribe,
                         mediainfo=mediainfo,
-                        success_episodes=list(existing_episodes_in_cloud)
+                        success_episodes=list(existing_episodes_in_cloud),
+                        library_lack=library_lack
                     )
+                    # 缺失集数已全部补齐，清除历史积分记录
+                    if hasattr(self._search_handler, 'clear_sub_points'):
+                        self._search_handler.clear_sub_points(sub_key)
                 return transferred_count
 
-            # 过滤掉尚未播出的剧集，避免浪费搜索资源
+            # 过滤掉尚未播出的剧集，避免浪费搜索和解锁资源
             if mediainfo.tmdb_id:
                 try:
                     from app.chain.tmdb import TmdbChain
@@ -527,17 +662,23 @@ class SyncHandler:
 
             logger.info(f"{mediainfo.title_year} S{season} 待转存剧集：{missing_episodes}")
 
-            # 创建订阅过滤条件（exclude/filter 是硬拒绝：命中即丢弃）
-            subscribe_filter = build_subscribe_filter(
-                subscribe,
-                self._frame_rate_pattern,
-                self._bit_depth_pattern,
-                self._vivid_pattern,
-                self._hq_pattern,
-                strict=True,
+            # 创建订阅过滤条件
+            subscribe_filter = SubscribeFilter(
+                quality=subscribe.quality,
+                resolution=subscribe.resolution,
+                effect=subscribe.effect,
+                strict=not is_best_version,
+                mediainfo=mediainfo,
+                mp_params=mp_filter.build_filter_params(subscribe),
+                rule_groups=mp_filter.resolve_rule_groups(subscribe, is_best_version, self._system_config),
             )
             if subscribe_filter.has_filters():
-                logger.info(f"{mediainfo.title} S{season} 过滤条件(严格模式) - 质量: {subscribe.quality}, 分辨率: {subscribe.resolution}, 特效: {subscribe.effect}")
+                mode_text = "洗版模式" if is_best_version else "订阅模式"
+                logger.info(
+                    f"{mediainfo.title} 过滤口径："
+                    + mp_filter.describe(subscribe, is_best_version, self._system_config)
+                )
+                logger.info(f"{mediainfo.title} S{season} 过滤条件({mode_text}) - 质量: {subscribe.quality}, 分辨率: {subscribe.resolution}, 特效: {subscribe.effect}")
 
             # 成功转存的集数列表
             success_episodes = []
@@ -587,6 +728,23 @@ class SyncHandler:
                     share_url = resource.get("url", "")
                     resource_title = resource.get("title", "")
 
+                    # 检查是否是刚搜索出尚未真正解锁的延期解锁资源（HDHive / RE0），按资源来源分发到对应客户端
+                    if resource.get("need_unlock") and not share_url:
+                        slug = resource.get("slug")
+                        if slug:
+                            logger.info(f"遇到需要解锁的收费资源 {resource_title} (slug: {slug})，尝试消耗积分解锁...")
+                            unlocked_url = self._search_handler.unlock_resource(
+                                source=resource.get("source", "hdhive"), slug=slug,
+                                unlock_points=resource.get("unlock_points", 0)
+                            )
+                            if not unlocked_url:
+                                logger.error(f"未能解锁收费资源: {resource_title}")
+                                continue
+                            share_url = unlocked_url
+                            # 更新当前字典以便存入历史或记录这个 url
+                            resource["url"] = share_url
+                            resource["need_unlock"] = False
+
                     if not share_url:
                         continue
 
@@ -598,12 +756,15 @@ class SyncHandler:
                         if not share_status.is_valid:
                             logger.warning(f"分享链接无效：{share_url}，原因：{share_status.status_text}")
                             continue
+                        if self._skip_oversize_share(share_status, share_url):
+                            continue
 
                         # 列出分享内容
                         share_files = self._p115_manager.list_share_files(
                             share_url,
                             target_season=(season if self._skip_other_season_dirs else None)
                         )
+                        share_files = self._drop_disc_images(share_files)
                         if not share_files:
                             logger.info(f"分享链接无内容：{share_url}")
                             continue
@@ -629,11 +790,22 @@ class SyncHandler:
                                 _, current_score = subscribe_filter.match(file_name) if subscribe_filter.has_filters() else (True, 0)
                                 is_perfect = subscribe_filter.is_perfect_match(file_name) if subscribe_filter.has_filters() else True
 
+                                is_upgrade = False
+                                if is_best_version and episode in episode_history_scores:
+                                    old_score = episode_history_scores[episode]
+                                    if current_score <= old_score:
+                                        logger.info(f"E{episode:02d} 已有分数 {old_score}，当前 {current_score}，跳过")
+                                        continue
+                                    else:
+                                        logger.info(f"E{episode:02d} 洗版：旧分数 {old_score} -> 新分数 {current_score}")
+                                        is_upgrade = True
+
                                 matched_items.append({
                                     "file": matched_file,
                                     "episode": episode,
                                     "score": current_score,
-                                    "is_perfect": is_perfect
+                                    "is_perfect": is_perfect,
+                                    "is_upgrade": is_upgrade
                                 })
 
                         if not matched_items:
@@ -667,6 +839,7 @@ class SyncHandler:
                             file_name = item["file"]["name"]
                             current_score = item["score"]
                             is_perfect = item["is_perfect"]
+                            is_upgrade = item["is_upgrade"]
                             success = file_id in success_id_set
 
                             history_item = {
@@ -685,14 +858,17 @@ class SyncHandler:
 
                             if success:
                                 transferred_count += 1
+                                episode_history_scores[episode] = current_score
 
                                 if episode in missing_episodes:
                                     missing_episodes.remove(episode)
 
-                                success_episodes.append(episode)
+                                if not is_upgrade:
+                                    success_episodes.append(episode)
 
                                 score_info = f"(分数:{current_score}, 完美匹配:{is_perfect})" if subscribe_filter.has_filters() else ""
-                                logger.info(f"成功转存：{mediainfo.title} S{season:02d}E{episode:02d} {score_info}")
+                                upgrade_info = " [洗版升级]" if is_upgrade else ""
+                                logger.info(f"成功转存：{mediainfo.title} S{season:02d}E{episode:02d} {score_info}{upgrade_info}")
 
                                 # 收集转存详情
                                 existing_detail = next(
@@ -736,7 +912,7 @@ class SyncHandler:
                                     download_hash=share_url,
                                     torrent_name=resource_title,
                                     torrent_site="115网盘",
-                                    username="P115CloudSub",
+                                    username="P115StrgmSub",
                                     date=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                                     note={"source": f"Subscribe|{subscribe.name}", "share_url": share_url}
                                 )
@@ -766,32 +942,63 @@ class SyncHandler:
                 self._subscribe_handler.check_and_finish_subscribe(
                     subscribe=subscribe,
                     mediainfo=mediainfo,
-                    success_episodes=all_success_episodes
+                    success_episodes=all_success_episodes,
+                    library_lack=library_lack
                 )
+                # 如果订阅已完成（缺失集数归零），清除该订阅的历史积分记录
+                total_ep = subscribe.total_episode or 0
+                start_ep = subscribe.start_episode or 1
+                if total_ep > 0:
+                    expected = set(range(start_ep, total_ep + 1))
+                    downloaded = set(subscribe.note or []).union(set(all_success_episodes))
+                    if not (expected - downloaded):
+                        if hasattr(self._search_handler, 'clear_sub_points'):
+                            self._search_handler.clear_sub_points(sub_key)
 
         except Exception as e:
             logger.error(f"处理订阅 {subscribe.name} 出错：{str(e)}")
 
         return transferred_count
 
-    # ==================== 委托方法（洗版 / 守护） ====================
+    def send_transfer_notification(self, transfer_details: List[Dict[str, Any]], total_count: int):
+        """
+        发送转存完成通知
 
-    def auto_upgrade_scan(self, source: str) -> None:
-        """自动洗版扫描（委托 UpgradeHandler）"""
-        self._upgrade_handler.auto_upgrade_scan(source)
+        :param transfer_details: 转存详情列表
+        :param total_count: 转存总数
+        """
+        if not transfer_details or not self._post_message:
+            return
 
-    def process_expired_deletions(self) -> None:
-        """处理到期的延迟删除任务（委托 UpgradeHandler）"""
-        self._upgrade_handler.process_expired_deletions()
+        text_lines = []
+        first_image = None
 
-    def self_heal_cleanup(self) -> None:
-        """episode_priority 自愈清理（委托 UpgradeHandler）"""
-        self._upgrade_handler.self_heal_cleanup()
+        for detail in transfer_details:
+            if detail.get("type") == "电影":
+                title = detail.get("title", "未知")
+                year = detail.get("year", "")
+                text_lines.append(f"{title} ({year})")
+                if not first_image and detail.get("image"):
+                    first_image = detail.get("image")
+            else:
+                title = detail.get("title", "未知")
+                season = detail.get("season", 1)
+                episodes = detail.get("episodes", [])
+                episodes.sort()
+                if len(episodes) <= 5:
+                    ep_str = ", ".join([f"E{e:02d}" for e in episodes])
+                else:
+                    ep_str = f"E{episodes[0]:02d}-E{episodes[-1]:02d} 共{len(episodes)}集"
+                text_lines.append(f"{title} S{season:02d} {ep_str}")
+                if not first_image and detail.get("image"):
+                    first_image = detail.get("image")
 
-    def guardian_check(self, all_subs) -> int:
-        """集数守护 & 日历修复（委托 GuardianHandler）"""
-        return self._guardian_handler.guardian_check(all_subs)
+        if len(text_lines) > 10:
+            text_lines = text_lines[:10]
+            text_lines.append(f"... 等共 {len(transfer_details)} 项")
 
-    def send_transfer_notification(self, transfer_details: List[Dict[str, Any]], total_count: int) -> None:
-        """发送转存完成通知（委托 GuardianHandler）"""
-        self._guardian_handler.send_transfer_notification(transfer_details, total_count)
+        self._post_message(
+            mtype=NotificationType.Plugin,
+            title=f"【115网盘订阅追更】转存完成",
+            text=f"本次共转存 {total_count} 个文件\n\n" + "\n".join(text_lines)
+        )
