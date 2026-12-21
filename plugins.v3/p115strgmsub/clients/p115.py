@@ -112,11 +112,6 @@ class RateLimiter:
     确保请求之间有最小间隔，并添加随机抖动避免触发风控
     """
 
-    # 单次列目录最多读取的条目数（跨递归共享），防止超大合集分享卡死线程
-    MAX_SHARE_ITEMS: int = 3000
-    # 单个分享的体积上限（字节）：超过视为整包合集，直接跳过不遍历
-    MAX_SHARE_SIZE: int = 500 * 1024 ** 3
-
     def __init__(self, min_interval: float = 1.5, jitter_ratio: float = 0.3):
         """
         :param min_interval: 基础请求间隔（秒），实际间隔会在此基础上随机浮动
@@ -239,6 +234,11 @@ class P115ClientManager:
     DEFAULT_PATH_CACHE_TTL = 3600   # 路径缓存过期时间（秒）
     DEFAULT_MAX_RETRIES = 3         # 最大重试次数
     DEFAULT_JITTER_RATIO = 0.3      # 请求间隔随机抖动比例（±30%）
+
+    # 单次列目录最多读取的条目数（跨递归共享），防止超大合集分享卡死线程
+    MAX_SHARE_ITEMS: int = 3000
+    # 单个分享的体积上限（字节）：超过视为整包合集，直接跳过不遍历
+    MAX_SHARE_SIZE: int = 500 * 1024 ** 3
 
     def __init__(
         self,
