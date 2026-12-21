@@ -1,9 +1,13 @@
 """
 API 处理模块
 负责插件的外部 API 接口
+
+所有接口统一返回 schemas.Response：MoviePilot V3 前端要求插件 API 响应恰好为
+success / message / data 三键信封，手写 dict 缺少 data 会被判定为「服务器返回了无效响应」。
 """
 from typing import Callable
 
+from app import schemas
 from app.core.config import settings
 from app.log import logger
 
@@ -37,7 +41,7 @@ class ApiHandler:
         self._get_data = get_data_func
         self._save_data = save_data_func
 
-    def search(self, keyword: str, apikey: str) -> dict:
+    def search(self, keyword: str, apikey: str) -> schemas.Response:
         """
         API: 搜索网盘资源
 
@@ -46,15 +50,18 @@ class ApiHandler:
         :return: 搜索结果
         """
         if apikey != settings.API_TOKEN:
-            return {"error": "API密钥错误"}
+            return schemas.Response(success=False, message="API密钥错误")
 
         if not self._pansou_client:
-            return {"error": "PanSou 客户端未初始化"}
+            return schemas.Response(success=False, message="PanSou 客户端未初始化")
 
         cloud_types = ["115"] if self._only_115 else None
-        return self._pansou_client.search(keyword=keyword, cloud_types=cloud_types, limit=10)
+        result = self._pansou_client.search(keyword=keyword, cloud_types=cloud_types, limit=10)
+        if isinstance(result, dict) and result.get("error"):
+            return schemas.Response(success=False, message=str(result.get("error")), data=result)
+        return schemas.Response(success=True, message="", data=result)
 
-    def transfer(self, share_url: str, save_path: str, apikey: str) -> dict:
+    def transfer(self, share_url: str, save_path: str, apikey: str) -> schemas.Response:
         """
         API: 转存分享链接
 
@@ -64,15 +71,17 @@ class ApiHandler:
         :return: 转存结果
         """
         if apikey != settings.API_TOKEN:
-            return {"success": False, "error": "API密钥错误"}
+            return schemas.Response(success=False, message="API密钥错误")
 
         if not self._p115_manager:
-            return {"success": False, "error": "115 客户端未初始化"}
+            return schemas.Response(success=False, message="115 客户端未初始化")
 
         success = self._p115_manager.transfer_share(share_url, save_path or self._save_path)
-        return {"success": success}
+        return schemas.Response(success=bool(success),
+                                message="" if success else "转存失败",
+                                data={"success": bool(success)})
 
-    def clear_history(self, apikey: str) -> dict:
+    def clear_history(self, apikey: str) -> schemas.Response:
         """
         API: 清空历史记录
 
@@ -80,14 +89,14 @@ class ApiHandler:
         :return: 操作结果
         """
         if apikey != settings.API_TOKEN:
-            return {"success": False, "message": "API密钥错误"}
+            return schemas.Response(success=False, message="API密钥错误")
 
         if self._save_data:
             self._save_data('history', [])
         logger.info("115网盘订阅追更历史记录已清空")
-        return {"success": True, "message": "历史记录已清空"}
+        return schemas.Response(success=True, message="历史记录已清空", data=None)
 
-    def list_directories(self, path: str = "/", apikey: str = "") -> dict:
+    def list_directories(self, path: str = "/", apikey: str = "") -> schemas.Response:
         """
         API: 列出115网盘指定路径下的目录
 
@@ -96,10 +105,10 @@ class ApiHandler:
         :return: 目录列表
         """
         if apikey != settings.API_TOKEN:
-            return {"success": False, "error": "API密钥错误"}
+            return schemas.Response(success=False, message="API密钥错误")
 
         if not self._p115_manager:
-            return {"success": False, "error": "115客户端未初始化"}
+            return schemas.Response(success=False, message="115客户端未初始化")
 
         try:
             directories = self._p115_manager.list_directories(path)
@@ -116,12 +125,11 @@ class ApiHandler:
             else:
                 breadcrumbs.append({"name": "根目录", "path": "/"})
 
-            return {
-                "success": True,
+            return schemas.Response(success=True, message="", data={
                 "path": path,
                 "breadcrumbs": breadcrumbs,
-                "directories": directories
-            }
+                "directories": directories,
+            })
         except Exception as e:
             logger.error(f"列出115目录失败: {e}")
-            return {"success": False, "error": str(e)}
+            return schemas.Response(success=False, message=str(e))

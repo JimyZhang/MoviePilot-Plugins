@@ -346,8 +346,9 @@ class UIConfig:
                                           'props': {'color': 'primary', 'variant': 'outlined', 'size': 'small',
                                                     'prepend-icon': 'mdi-cloud-upload'},
                                           'text': '立即同步订阅',
-                                          'events': {'click': {'api': f'/plugin/P115StrgmSub/sync_rdhub_subscriptions?apikey={settings.API_TOKEN}',
-                                                               'method': 'get'}}}]},
+                                          'events': {'click': {'api': 'plugin/P115StrgmSub/sync_rdhub_subscriptions',
+                                                               'method': 'get',
+                                                               'params': {'apikey': settings.API_TOKEN}}}}]},
                             {'component': 'VCol', 'props': {'cols': 12, 'md': 4},
                              'content': [{'component': 'VAlert', 'props': {
                                  'type': 'info', 'variant': 'tonal',
@@ -840,8 +841,9 @@ class UIConfig:
                                     'text': '立即搜索',
                                     'events': {
                                         'click': {
-                                            'api': f'/plugin/P115StrgmSub/sync_subscribes?apikey={settings.API_TOKEN}',
-                                            'method': 'get'
+                                            'api': 'plugin/P115StrgmSub/sync_subscribes',
+                                            'method': 'get',
+                                            'params': {'apikey': settings.API_TOKEN}
                                         }
                                     }
                                 }]
@@ -855,8 +857,9 @@ class UIConfig:
                                     'text': '清空历史记录',
                                     'events': {
                                         'click': {
-                                            'api': f'/plugin/P115StrgmSub/clear_history?apikey={settings.API_TOKEN}',
-                                            'method': 'post'
+                                            'api': 'plugin/P115StrgmSub/clear_history',
+                                            'method': 'get',
+                                            'params': {'apikey': settings.API_TOKEN}
                                         }
                                     }
                                 }]

@@ -20,6 +20,7 @@ from app.db.subscribe_oper import SubscribeOper
 from app.db.models.site import Site
 from app.log import logger
 from app.plugins import _PluginBase
+from app import schemas
 from app.schemas.types import EventType, MediaType, NotificationType, SystemConfigKey
 
 from .clients import (
@@ -43,7 +44,7 @@ class P115StrgmSub(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.5.27"
+    plugin_version = "1.5.29"
     # 插件作者
     plugin_author = "zoom521241"
     # 作者主页
@@ -781,12 +782,12 @@ class P115StrgmSub(_PluginBase):
             logger.warning(f"RDhub 取消订阅失败：TMDB {tmdb_id} - {e}")
             return False
 
-    def sync_rdhub_subscriptions(self) -> dict:
+    def sync_rdhub_subscriptions(self) -> schemas.Response:
         """一次性全量同步：MP 电影订阅 → RDhub（差集，已存在的跳过）"""
         if not self._rdhub_sub_sync_enabled:
-            return {"success": False, "message": "订阅同步开关未开启"}
+            return schemas.Response(success=False, message="订阅同步开关未开启")
         if not self._rdhub_ready():
-            return {"success": False, "message": "RDhub 客户端未就绪（检查账号密码/开关）"}
+            return schemas.Response(success=False, message="RDhub 客户端未就绪（检查账号密码/开关）")
         client = self._rdhub_client
         try:
             mp_subs = [
@@ -794,12 +795,12 @@ class P115StrgmSub(_PluginBase):
                 if getattr(s, "type", "") == "电影" and getattr(s, "state", "") in ("R", "P", None)
             ]
         except Exception as e:
-            return {"success": False, "message": f"读取 MP 订阅失败：{e}"}
+            return schemas.Response(success=False, message=f"读取 MP 订阅失败：{e}")
 
         try:
             site_subs = client.list_subscriptions()
         except Exception as e:
-            return {"success": False, "message": f"读取 RDhub 订阅失败：{e}"}
+            return schemas.Response(success=False, message=f"读取 RDhub 订阅失败：{e}")
 
         existing = {
             str(item.get("tmdb_id"))
@@ -822,7 +823,9 @@ class P115StrgmSub(_PluginBase):
                 failed += 1
         summary = f"共 {len(mp_subs)} 条电影订阅：新增 {added}，已存在 {skipped}，失败 {failed}"
         logger.info(f"RDhub 订阅同步完成：{summary}")
-        return {"success": True, "message": summary, "added": added, "skipped": skipped, "failed": failed}
+        # 统计明细收进 data：信封只允许 success / message / data 三键，额外键会被前端判为无效响应
+        return schemas.Response(success=True, message=summary,
+                                data={"added": added, "skipped": skipped, "failed": failed})
 
     # ------------------ init_plugin ------------------
 
@@ -1565,7 +1568,7 @@ class P115StrgmSub(_PluginBase):
             {
                 "path": "/clear_history",
                 "endpoint": self.api_clear_history,
-                "methods": ["POST"],
+                "methods": ["GET"],
                 "summary": "清空历史记录"
             }
         ]
@@ -1780,7 +1783,7 @@ class P115StrgmSub(_PluginBase):
 
     # ------------------ API包装（用于 get_api） ------------------
 
-    def api_clear_history(self, apikey: str) -> dict:
+    def api_clear_history(self, apikey: str) -> schemas.Response:
         return self._api_handler.clear_history(apikey)
 
     # ------------------ 同步入口（触发条件1） ------------------
@@ -1804,22 +1807,27 @@ class P115StrgmSub(_PluginBase):
                 logger.error(f"同步任务异常：{e}")
                 success = False
             finally:
-                # 仅在用户开启了���蔽系统订阅时，才执行自动窗口切换逻辑
+                # 仅在用户开启了屏蔽系统订阅时，才执行自动窗口切换逻辑
                 if success and self._block_system_subscribe and self._is_last_run_today(run_start):
                     if int(self._unblock_delay_minutes) < 0 or (not self._window_enabled()):
                         self._enter_blocked(reason="触发条件1")
                     else:
                         self._schedule_unblock_after_delay(datetime.datetime.now(tz=pytz.timezone(settings.TZ)))
 
+        # 同时作为「立即搜索」按钮的 GET 端点：必须返回标准三键信封，否则前端判为无效响应
+        if success:
+            return schemas.Response(success=True, message="同步任务已完成", data=None)
+        return schemas.Response(success=False, message="同步任务未完成，请查看插件日志", data=None)
+
     # ------------------ 业务 API（保留） ------------------
 
-    def api_search(self, keyword: str, apikey: str) -> dict:
+    def api_search(self, keyword: str, apikey: str) -> schemas.Response:
         return self._api_handler.search(keyword, apikey)
 
-    def api_transfer(self, share_url: str, save_path: str, apikey: str) -> dict:
+    def api_transfer(self, share_url: str, save_path: str, apikey: str) -> schemas.Response:
         return self._api_handler.transfer(share_url, save_path, apikey)
 
-    def api_list_directories(self, path: str = "/", apikey: str = "") -> dict:
+    def api_list_directories(self, path: str = "/", apikey: str = "") -> schemas.Response:
         return self._api_handler.list_directories(path, apikey)
 
     @eventmanager.register(EventType.PluginAction)
